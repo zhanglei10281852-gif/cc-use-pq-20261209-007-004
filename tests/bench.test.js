@@ -137,7 +137,7 @@ test('public capture, review and evidence commands return reproducible distinct 
   assert.deepEqual(reviewed, sealed);
   assert.equal(evidence.digest, sealed.digest);
   assert.equal(evidence.process.code, 0);
-  assert.equal(evidence.inventory.length, 3);
+  assert.equal(evidence.inventory.length, 5);
   assert.ok(evidence.traceBytes > 100);
   assert.equal(evidence.inventory.find(item => item.name === 'offset.so').buildId,
     probe(sealed.assessment.steps[1]).buildId);

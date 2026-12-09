@@ -1,4 +1,8 @@
-/* Cooperative x86-64 bench. Only the supplied probe entry is called. */
+/* Cooperative x86-64 bench. Only the supplied probe entry is called.
+   With the optional "timed" argument the bench also emits SPAN records that
+   bracket the load, gauge, probe and unload phases of every step with
+   CLOCK_MONOTONIC and CLOCK_THREAD_CPUTIME_ID readings, so reviewers can
+   attribute elapsed time to the actually loaded probe of each step. */
 .intel_syntax noprefix
 .section .rodata
 file_maps:      .asciz "/proc/self/maps"
@@ -7,14 +11,20 @@ map_record:     .asciz "MAP %s"
 begin_record:   .asciz "BEGIN %s %d\n"
 hit_record:     .asciz "HIT %s %lx\n"
 end_record:     .asciz "END %s %d %d\n"
+span_record:    .asciz "SPAN %s %s %lx %lx %lx %lx\n"
 header_record:  .asciz "BENCH 1 %d\n"
 done_record:    .asciz "DONE"
 symbol_probe:   .asciz "probe_response"
 reference_role: .asciz "reference"
 probe_role:     .asciz "probe"
+span_load:      .asciz "load"
+span_reference: .asciz "reference"
+span_probe:     .asciz "probe"
+span_unload:    .asciz "unload"
 mode_mixed:     .asciz "mixed"
 mode_cut:       .asciz "interrupted"
 mode_reference: .asciz "reference"
+mode_timed:     .asciz "timed"
 warmup_name:    .asciz "warmup"
 reload_name:    .asciz "reload"
 return_name:    .asciz "return"
@@ -29,6 +39,37 @@ bench_reference:
     lea eax, [rdi + rdi * 2]
     ret
 .size bench_reference, .-bench_reference
+
+/* read_clock: edi = clock id, returns rax = clock reading in nanoseconds. */
+.type read_clock, @function
+read_clock:
+    sub rsp, 24
+    mov rsi, rsp
+    call clock_gettime@PLT
+    imul rax, QWORD PTR [rsp], 1000000000
+    add rax, QWORD PTR [rsp + 8]
+    add rsp, 24
+    ret
+.size read_clock, .-read_clock
+
+/* emit_span(step=rdi, label=rsi, wall0=rdx, cpu0=rcx, wall1=r8, cpu1=r9). */
+.type emit_span, @function
+emit_span:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 16
+    mov [rsp], r9                  /* cpu1 travels on the stack */
+    mov rax, rcx
+    mov rcx, rdx                   /* wall0 */
+    mov r9, rax                    /* cpu0 */
+    mov rdx, rsi                   /* label */
+    mov rsi, rdi                   /* step name */
+    lea rdi, span_record[rip]
+    xor eax, eax
+    call printf@PLT
+    leave
+    ret
+.size emit_span, .-emit_span
 
 /* Emit full rows from /proc/self/maps. A read error leaves the step unsealed. */
 .type print_maps, @function
@@ -75,16 +116,24 @@ print_maps:
     ret
 .size print_maps, .-print_maps
 
-/* step(name, input, probe_path, interrupt) returns true only after closure. */
+/* step(name, input, probe_path, interrupt, timed) returns true only after closure. */
 .type step, @function
 step:
     push rbp
     mov rbp, rsp
-    sub rsp, 48
+    sub rsp, 96
     mov [rbp - 8], rdi              /* step name */
     mov [rbp - 12], esi             /* synthetic input */
     mov [rbp - 16], ecx             /* interrupt flag */
-    mov rdi, rdx
+    mov [rbp - 44], r8d             /* timing flag */
+    mov [rbp - 88], rdx             /* probe path */
+    mov edi, 1                      /* CLOCK_MONOTONIC */
+    call read_clock
+    mov [rbp - 56], rax             /* load wall start */
+    mov edi, 3                      /* CLOCK_THREAD_CPUTIME_ID */
+    call read_clock
+    mov [rbp - 64], rax             /* load cpu start */
+    mov rdi, [rbp - 88]
     mov esi, 2                     /* RTLD_NOW | RTLD_LOCAL */
     call dlopen@PLT
     test rax, rax
@@ -96,6 +145,22 @@ step:
     test rax, rax
     je .step_no_symbol
     mov [rbp - 32], rax
+    mov edi, 3
+    call read_clock
+    mov [rbp - 72], rax             /* load cpu end */
+    mov edi, 1
+    call read_clock
+    mov [rbp - 80], rax             /* load wall end */
+    cmp DWORD PTR [rbp - 44], 0
+    je .load_span_done
+    mov rdi, [rbp - 8]
+    lea rsi, span_load[rip]
+    mov rdx, [rbp - 56]
+    mov rcx, [rbp - 64]
+    mov r8, [rbp - 80]
+    mov r9, [rbp - 72]
+    call emit_span
+.load_span_done:
 
     lea rdi, begin_record[rip]
     mov rsi, [rbp - 8]
@@ -106,18 +171,62 @@ step:
     test eax, eax
     je .step_abort
 
+    mov edi, 1
+    call read_clock
+    mov [rbp - 56], rax             /* gauge wall start */
+    mov edi, 3
+    call read_clock
+    mov [rbp - 64], rax             /* gauge cpu start */
     mov edi, [rbp - 12]
     call bench_reference
     mov [rbp - 36], eax
+    mov edi, 3
+    call read_clock
+    mov [rbp - 72], rax             /* gauge cpu end */
+    mov edi, 1
+    call read_clock
+    mov [rbp - 80], rax             /* gauge wall end */
+    cmp DWORD PTR [rbp - 44], 0
+    je .gauge_span_done
+    mov rdi, [rbp - 8]
+    lea rsi, span_reference[rip]
+    mov rdx, [rbp - 56]
+    mov rcx, [rbp - 64]
+    mov r8, [rbp - 80]
+    mov r9, [rbp - 72]
+    call emit_span
+.gauge_span_done:
     lea rdi, hit_record[rip]
     lea rsi, reference_role[rip]
     lea rdx, bench_reference[rip]
     xor eax, eax
     call printf@PLT
 
+    mov edi, 1
+    call read_clock
+    mov [rbp - 56], rax             /* probe wall start */
+    mov edi, 3
+    call read_clock
+    mov [rbp - 64], rax             /* probe cpu start */
     mov edi, [rbp - 12]
     call QWORD PTR [rbp - 32]
     mov [rbp - 40], eax
+    mov edi, 3
+    call read_clock
+    mov [rbp - 72], rax             /* probe cpu end */
+    mov edi, 1
+    call read_clock
+    mov [rbp - 80], rax             /* probe wall end */
+    cmp DWORD PTR [rbp - 44], 0
+    je .probe_span_done
+    mov rdi, [rbp - 8]
+    lea rsi, span_probe[rip]
+    mov rdx, [rbp - 56]
+    mov rcx, [rbp - 64]
+    mov r8, [rbp - 80]
+    mov r9, [rbp - 72]
+    call emit_span
+.probe_span_done:
     lea rdi, hit_record[rip]
     lea rsi, probe_role[rip]
     mov rdx, [rbp - 32]
@@ -132,8 +241,32 @@ step:
     mov ecx, [rbp - 40]
     xor eax, eax
     call printf@PLT
+    mov edi, 1
+    call read_clock
+    mov [rbp - 56], rax             /* unload wall start */
+    mov edi, 3
+    call read_clock
+    mov [rbp - 64], rax             /* unload cpu start */
     mov rdi, [rbp - 24]
     call dlclose@PLT
+    mov [rbp - 88], eax             /* dlclose result */
+    mov edi, 3
+    call read_clock
+    mov [rbp - 72], rax             /* unload cpu end */
+    mov edi, 1
+    call read_clock
+    mov [rbp - 80], rax             /* unload wall end */
+    cmp DWORD PTR [rbp - 44], 0
+    je .unload_span_done
+    mov rdi, [rbp - 8]
+    lea rsi, span_unload[rip]
+    mov rdx, [rbp - 56]
+    mov rcx, [rbp - 64]
+    mov r8, [rbp - 80]
+    mov r9, [rbp - 72]
+    call emit_span
+.unload_span_done:
+    mov eax, [rbp - 88]
     test eax, eax
     sete al
     movzx eax, al
@@ -153,8 +286,29 @@ step:
     mov rsi, QWORD PTR stderr[rip]
     call fputs@PLT
 .step_abort:
+    mov edi, 1
+    call read_clock
+    mov [rbp - 56], rax             /* aborted unload wall start */
+    mov edi, 3
+    call read_clock
+    mov [rbp - 64], rax             /* aborted unload cpu start */
     mov rdi, [rbp - 24]
     call dlclose@PLT
+    mov edi, 3
+    call read_clock
+    mov [rbp - 72], rax             /* aborted unload cpu end */
+    mov edi, 1
+    call read_clock
+    mov [rbp - 80], rax             /* aborted unload wall end */
+    cmp DWORD PTR [rbp - 44], 0
+    je .step_failed
+    mov rdi, [rbp - 8]
+    lea rsi, span_unload[rip]
+    mov rdx, [rbp - 56]
+    mov rcx, [rbp - 64]
+    mov r8, [rbp - 80]
+    mov r9, [rbp - 72]
+    call emit_span
 .step_failed:
     xor eax, eax
     leave
@@ -167,8 +321,21 @@ main:
     push rbp
     mov rbp, rsp
     sub rsp, 48
+    mov [rbp - 40], rsi             /* argv */
+    mov DWORD PTR [rbp - 44], 0     /* timing flag */
     cmp edi, 4
+    je .main_have_args
+    cmp edi, 5
     jne .main_usage
+    mov rax, [rsi + 32]
+    mov rdi, rax
+    lea rsi, mode_timed[rip]
+    call strcmp@PLT
+    test eax, eax
+    jne .main_usage
+    mov DWORD PTR [rbp - 44], 1
+.main_have_args:
+    mov rsi, [rbp - 40]
     mov rax, [rsi + 8]
     mov [rbp - 8], rax             /* requested profile */
     mov rax, [rsi + 16]
@@ -215,6 +382,7 @@ main:
     mov esi, 12
     mov rdx, [rbp - 16]
     xor ecx, ecx
+    mov r8d, [rbp - 44]
     call step
     test eax, eax
     je .main_interrupted
@@ -222,6 +390,7 @@ main:
     mov esi, -7
     mov rdx, [rbp - 24]
     mov ecx, [rbp - 36]
+    mov r8d, [rbp - 44]
     call step
     test eax, eax
     je .main_interrupted
@@ -229,6 +398,7 @@ main:
     mov esi, 24
     mov rdx, [rbp - 16]
     xor ecx, ecx
+    mov r8d, [rbp - 44]
     call step
     test eax, eax
     je .main_interrupted
@@ -247,4 +417,3 @@ main:
     ret
 .size main, .-main
 .section .note.GNU-stack,"",@progbits
-

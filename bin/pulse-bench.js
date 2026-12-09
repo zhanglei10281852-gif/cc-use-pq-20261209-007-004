@@ -10,7 +10,7 @@ import { loadWorklist, reviewWorklist } from '../review/worklist.js';
 
 const HELP = [
   'Pulse bench evidence',
-  '  pulse-bench capture <reference|mixed|interrupted> <archive-directory> <case-id>',
+  '  pulse-bench capture <reference|mixed|interrupted|compute|wait> <archive-directory> <case-id> [timed]',
   '  pulse-bench review <archive-directory> <case-id>',
   '  pulse-bench evidence <archive-directory> <case-id>',
   '  pulse-bench windows <archive-directory> <case-id> <probe|reference>',
@@ -33,6 +33,7 @@ function overview(entry) {
     caseId: entry.caseId,
     digest: entry.digest,
     profile: capture.profile,
+    timing: capture.timing === true,
     startedAt: capture.startedAt,
     durationMs: capture.durationMs,
     process: capture.exit,
@@ -51,11 +52,13 @@ export async function main(args, write = chunk => process.stdout.write(chunk)) {
   }
 
   if (command === 'capture') {
-    requireCount(values, 3);
+    if (values.length !== 3 && values.length !== 4) throw new Error(HELP);
     const [profile, directory, id] = values;
+    const timing = values.length === 4;
+    if (timing && values[3] !== 'timed') throw new Error(HELP);
     if (!profiles.includes(profile)) throw new Error('unknown profile: ' + profile);
     validateCaseId(id);
-    const capture = await captureBench(profile);
+    const capture = await captureBench(profile, { timing });
     const entry = await sealCase(directory, id, capture);
     writeJson(write, { ...entry, assessment: assess(capture) });
     return;

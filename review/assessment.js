@@ -6,9 +6,11 @@ const checkpoints = Object.freeze([
   { name: 'reload', input: -7 },
   { name: 'return', input: 24 },
 ]);
+const spanLabels = Object.freeze(['load', 'reference', 'probe', 'unload']);
+const timingCategories = Object.freeze(['probe-compute', 'probe-wait', 'swap', 'gauge', 'unattributed']);
 const roleImages = new Map([
   ['reference', new Set(['pulse-bench'])],
-  ['probe', new Set(['reference.so', 'offset.so'])],
+  ['probe', new Set(['reference.so', 'offset.so', 'compute.so', 'wait.so'])],
 ]);
 const roleSymbols = new Map([
   ['reference', 'bench_reference'],
@@ -39,6 +41,92 @@ function anchored(step, catalog) {
   return { observations, issues: [...issues] };
 }
 
+function spanWall(span) {
+  return Number(span.wallEnd - span.wallStart);
+}
+
+function classifyProbe(wallNs, cpuNs) {
+  return cpuNs * 4 >= wallNs ? 'probe-compute' : 'probe-wait';
+}
+
+function stepTiming(step, probeObservation) {
+  const spans = step.spans ?? [];
+  if (!spans.length) return { state: 'not-recorded' };
+  const byLabel = new Map(spans.map(span => [span.label, span]));
+  const missing = spanLabels.filter(label => !byLabel.has(label));
+  const categories = { 'probe-compute': 0, 'probe-wait': 0, swap: 0, gauge: 0, unattributed: null };
+  const probeSpan = byLabel.get('probe');
+  if (probeSpan) {
+    const wallNs = spanWall(probeSpan);
+    const cpuNs = Number(probeSpan.cpuEnd - probeSpan.cpuStart);
+    categories[classifyProbe(wallNs, cpuNs)] += wallNs;
+  }
+  for (const label of ['load', 'unload']) {
+    const span = byLabel.get(label);
+    if (span) categories.swap += spanWall(span);
+  }
+  const gaugeSpan = byLabel.get('reference');
+  if (gaugeSpan) categories.gauge += spanWall(gaugeSpan);
+  let covered = 0;
+  for (const span of spans) covered += spanWall(span);
+  if (byLabel.has('load') && byLabel.has('unload')) {
+    const total = Number(byLabel.get('unload').wallEnd - byLabel.get('load').wallStart);
+    categories.unattributed = Math.max(0, total - covered);
+  }
+  let dominant = null;
+  let largest = -1;
+  for (const category of timingCategories) {
+    const value = categories[category];
+    if (value !== null && value > largest) {
+      largest = value;
+      dominant = category;
+    }
+  }
+  return {
+    state: missing.length ? 'insufficient-coverage' : 'recorded',
+    missing,
+    categories,
+    dominant,
+    probe: probeObservation?.state === 'attributed'
+      ? { image: probeObservation.image, buildId: probeObservation.buildId }
+      : null,
+  };
+}
+
+function sessionTiming(steps, wire, capture) {
+  const totals = { 'probe-compute': 0, 'probe-wait': 0, swap: 0, gauge: 0, unattributed: 0, uncertain: 0 };
+  let recorded = 0;
+  let insufficient = 0;
+  let unattributedUnknown = 0;
+  for (const step of steps) {
+    const timing = step.timing;
+    if (timing.state === 'not-recorded') continue;
+    recorded++;
+    if (timing.state === 'insufficient-coverage') insufficient++;
+    for (const category of ['probe-compute', 'probe-wait', 'swap', 'gauge']) {
+      totals[category] += timing.categories[category];
+    }
+    if (timing.categories.unattributed === null) unattributedUnknown++;
+    else totals.unattributed += timing.categories.unattributed;
+  }
+  for (const span of wire.orphanSpans ?? []) totals.uncertain += spanWall(span);
+  const uncertainSpans = (wire.orphanSpans ?? []).length;
+  let state;
+  if (!recorded && !uncertainSpans) {
+    state = capture.timing === true ? 'partial' : 'not-recorded';
+  } else if (insufficient || unattributedUnknown || uncertainSpans || recorded !== steps.length) {
+    state = 'partial';
+  } else {
+    state = 'recorded';
+  }
+  return {
+    state,
+    totals,
+    uncertainSpans,
+    unattributedKnown: unattributedUnknown === 0,
+  };
+}
+
 function assessStep(step, expected, catalog) {
   const { observations, issues } = anchored(step, catalog);
   const matchesSchedule = step.name === expected?.name && step.input === expected.input;
@@ -57,6 +145,7 @@ function assessStep(step, expected, catalog) {
     hardware,
     observations,
     issues,
+    timing: stepTiming(step, probe),
   };
 }
 
@@ -114,6 +203,7 @@ export function assess(capture) {
     scheduledSteps: checkpoints.length,
     counts,
     steps,
+    timing: sessionTiming(steps, wire, capture),
   };
 }
 

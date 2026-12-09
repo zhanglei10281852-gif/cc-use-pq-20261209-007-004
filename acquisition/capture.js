@@ -7,8 +7,16 @@ import { buildPath } from '../instrument/build.js';
 import { snapshotImage } from '../images/catalog.js';
 import { MAX_STDERR, MAX_STDOUT } from './protocol.js';
 
-export const profiles = Object.freeze(['reference', 'mixed', 'interrupted']);
-export const fixtureNames = Object.freeze(['pulse-bench', 'reference.so', 'offset.so']);
+export const profiles = Object.freeze(['reference', 'mixed', 'interrupted', 'compute', 'wait']);
+export const fixtureNames = Object.freeze(['pulse-bench', 'reference.so', 'offset.so', 'compute.so', 'wait.so']);
+
+const schedules = Object.freeze({
+  reference: { mode: 'reference', replacement: 'reference.so' },
+  mixed: { mode: 'mixed', replacement: 'offset.so' },
+  interrupted: { mode: 'interrupted', replacement: 'offset.so' },
+  compute: { mode: 'mixed', replacement: 'compute.so' },
+  wait: { mode: 'mixed', replacement: 'wait.so' },
+});
 
 function boundedBuffer(limit, onOverflow) {
   const chunks = [];
@@ -58,11 +66,17 @@ function inventory(directory) {
   return Promise.all(fixtureNames.map(name => snapshotImage(path.join(directory, name), name)));
 }
 
-function observe(profile, images, timeoutMs) {
-  const [program, reference, offset] = images;
+function observe(profile, images, timeoutMs, timing) {
+  const schedule = schedules[profile];
+  const byName = new Map(images.map(image => [image.name, image]));
+  const program = byName.get('pulse-bench');
+  const reference = byName.get('reference.so');
+  const replacement = byName.get(schedule.replacement);
+  const args = [schedule.mode, reference.filename, replacement.filename];
+  if (timing) args.push('timed');
   return new Promise((resolve, reject) => {
     const start = performance.now();
-    const child = spawn(program.filename, [profile, reference.filename, offset.filename], {
+    const child = spawn(program.filename, args, {
       cwd: path.dirname(program.filename),
       env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -96,18 +110,19 @@ function observe(profile, images, timeoutMs) {
   });
 }
 
-export async function captureBench(profile, { timeoutMs = 5000 } = {}) {
+export async function captureBench(profile, { timeoutMs = 5000, timing = false } = {}) {
   if (!profiles.includes(profile)) throw new Error('unknown bench profile: ' + profile);
   if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Linux x86-64 is required');
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000) {
     throw new Error('capture timeout must be between 1 and 30000 ms');
   }
+  if (typeof timing !== 'boolean') throw new Error('timing flag must be a boolean');
   const directory = await mkdtemp(path.join(os.tmpdir(), 'pulse-runtime-'));
   try {
     await stageFixtures(directory);
     const before = await inventory(directory);
     const startedAt = new Date().toISOString();
-    const result = await observe(profile, before, timeoutMs);
+    const result = await observe(profile, before, timeoutMs, timing);
     const after = await inventory(directory);
     if (!before.every((image, index) => sameImage(image, after[index]))) {
       throw new Error('fixture inventory changed during the run; repeat the measurement with a stable build');
@@ -115,6 +130,7 @@ export async function captureBench(profile, { timeoutMs = 5000 } = {}) {
     return {
       schema: 1,
       profile,
+      timing,
       startedAt,
       images: before,
       ...result,

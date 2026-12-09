@@ -162,3 +162,81 @@ test('bad UTF-8 and out-of-range signed measurements remain distinguishable', ()
   assert.equal(value.steps.length, 0);
 });
 
+const timedStep = [
+  'SPAN warmup load 100 1a0 10 18',
+  'BEGIN warmup 12',
+  'MAP ' + mapLine,
+  'MAP ' + mapTwo,
+  'SPAN warmup reference 1b0 1c0 20 28',
+  'HIT reference 400210',
+  'SPAN warmup probe 1d0 200 30 48',
+  'END warmup 36 36',
+  'SPAN warmup unload 210 220 50 58',
+];
+
+test('timed records bind load, execution and unload spans to their own step', () => {
+  const result = decode('BENCH 1 733', ...timedStep, 'DONE');
+  assert.equal(result.integrity, 'complete');
+  assert.equal(result.orphanSpans.length, 0);
+  const [warmup] = result.steps;
+  assert.deepEqual(warmup.spans.map(span => span.label), ['load', 'reference', 'probe', 'unload']);
+  const probe = warmup.spans.find(span => span.label === 'probe');
+  assert.equal(probe.wallStart, 0x1d0n);
+  assert.equal(probe.wallEnd, 0x200n);
+  assert.equal(probe.cpuEnd - probe.cpuStart, 0x18n);
+});
+
+test('spans of an unsealed step survive as orphans instead of joining the prefix', () => {
+  const result = decode('BENCH 1 733', ...timedStep,
+    'SPAN reload load 300 310 60 68', 'BEGIN reload -7',
+    'MAP ' + mapLine, 'SPAN reload probe 320 330 70 78', 'HIT probe 400210');
+  assert.equal(result.integrity, 'partial');
+  assert.equal(result.steps.length, 1);
+  assert.match(result.issue, /unsealed step: reload/);
+  assert.deepEqual(result.orphanSpans.map(span => [span.step, span.label]),
+    [['reload', 'load'], ['reload', 'probe']]);
+});
+
+test('a dangling load span for a step that never opens stays uncertain', () => {
+  const result = decode('BENCH 1 733', ...timedStep, 'SPAN reload load 300 310 60 68');
+  assert.equal(result.integrity, 'partial');
+  assert.equal(result.steps.length, 1);
+  assert.deepEqual(result.orphanSpans.map(span => span.label), ['load']);
+  assert.equal(result.orphanSpans[0].step, 'reload');
+});
+
+test('span placement violations invalidate the trace instead of reattributing time', () => {
+  const insideLoad = decode('BENCH 1 733', 'BEGIN warmup 12', 'SPAN warmup load 100 1a0 10 18');
+  const outsideProbe = decode('BENCH 1 733', ...timedStep, 'SPAN warmup probe 230 240 60 68');
+  const strayUnload = decode('BENCH 1 733', ...timedStep, 'SPAN reload unload 300 310 70 78');
+  const lateLoad = decode('BENCH 1 733', ...timedStep, 'SPAN warmup load 300 310 70 78', 'DONE');
+  for (const result of [insideLoad, outsideProbe, strayUnload, lateLoad]) {
+    assert.equal(result.integrity, 'invalid');
+    assert.match(result.issue, /span/);
+  }
+});
+
+test('repeated span labels and backward clocks are rejected', () => {
+  const repeated = decode('BENCH 1 733', 'SPAN warmup load 100 1a0 10 18',
+    'SPAN warmup load 1b0 1c0 20 28', 'BEGIN warmup 12');
+  const backward = decode('BENCH 1 733', 'SPAN warmup load 1a0 100 18 10');
+  const backwardCpu = decode('BENCH 1 733', 'SPAN warmup load 100 1a0 18 10');
+  for (const result of [repeated, backward, backwardCpu]) {
+    assert.equal(result.integrity, 'invalid');
+  }
+  assert.match(repeated.issue, /span label repeated/);
+  assert.match(backward.issue, /clocks moved backward/);
+  assert.match(backwardCpu.issue, /clocks moved backward/);
+});
+
+test('span records obey the terminal marker and the capture budgets', () => {
+  const afterDone = decode('BENCH 1 733', ...timedStep, 'DONE', 'SPAN warmup probe 300 310 60 68');
+  assert.equal(afterDone.integrity, 'invalid');
+  assert.match(afterDone.issue, /terminal marker/);
+  const flood = decode('BENCH 1 733',
+    ...Array.from({ length: 257 }, (_, index) => 'SPAN s' + index + ' load 100 1a0 10 18'));
+  assert.match(flood.issue, /span limit/);
+  const malformed = decode('BENCH 1 733', 'SPAN warmup probe 100');
+  assert.match(malformed.issue, /invalid span record/);
+});
+

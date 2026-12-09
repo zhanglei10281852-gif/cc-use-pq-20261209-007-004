@@ -31,6 +31,13 @@ function verifyCompiler() {
   }
 }
 
+export const probeVariants = Object.freeze([
+  ['reference.so', ['-DPROBE_BIAS=0']],
+  ['offset.so', ['-DPROBE_BIAS=4']],
+  ['compute.so', ['-DPROBE_BIAS=0', '-DPROBE_SPIN_MS=20']],
+  ['wait.so', ['-DPROBE_BIAS=0', '-DPROBE_WAIT_MS=100']],
+]);
+
 export function buildFixtures() {
   if (process.platform !== 'linux' || process.arch !== 'x64') {
     throw new Error('The pulse bench uses Linux x86-64 ELF fixtures');
@@ -44,13 +51,13 @@ export function buildFixtures() {
       ...flags, '-fPIE', '-pie', '-rdynamic',
       'instrument/bench.S', '-ldl', '-o', path.join(staging, 'pulse-bench'),
     ]);
-    for (const [name, bias] of [['reference.so', 0], ['offset.so', 4]]) {
+    for (const [name, defines] of probeVariants) {
       compile([
-        ...flags, '-fPIC', '-shared', '-DPROBE_BIAS=' + bias,
+        ...flags, '-fPIC', '-shared', ...defines,
         'instrument/probe.S', '-o', path.join(staging, name),
       ]);
     }
-    for (const name of ['pulse-bench', 'reference.so', 'offset.so']) {
+    for (const name of ['pulse-bench', ...probeVariants.map(([name]) => name)]) {
       renameSync(path.join(staging, name), path.join(buildPath, name));
     }
   } finally {

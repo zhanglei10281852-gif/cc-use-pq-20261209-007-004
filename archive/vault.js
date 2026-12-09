@@ -39,6 +39,9 @@ function verifyCapture(capture) {
       !Number.isSafeInteger(capture.durationMs) || capture.durationMs < 0) {
     throw new Error('invalid capture header');
   }
+  if (capture.timing !== undefined && typeof capture.timing !== 'boolean') {
+    throw new Error('invalid capture header');
+  }
   const exit = capture.exit;
   if (!exit || !Number.isInteger(exit.pid) || exit.pid < 1 || exit.pid > 2147483647) {
     throw new Error('invalid process identity');
@@ -62,6 +65,7 @@ function capturePayload(capture) {
   return {
     schema: capture.schema,
     profile: capture.profile,
+    timing: capture.timing === true,
     startedAt: capture.startedAt,
     durationMs: capture.durationMs,
     exit: { code: capture.exit.code, pid: capture.exit.pid, signal: capture.exit.signal, issue: capture.exit.issue },
